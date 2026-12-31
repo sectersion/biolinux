@@ -281,6 +281,7 @@ type irGlobal struct {
 	val      constVal
 	align    int64
 	external bool
+	local    bool
 	section  string
 	mod      *irModule
 }
@@ -1083,10 +1084,14 @@ func parseGlobal(line string, mod *irModule) (*irGlobal, error) {
 	rest := strings.TrimSpace(line[eq+1:])
 	fields := strings.Fields(rest)
 	external := false
+	local := false
 	kindIdx := -1
 	for i, f := range fields {
 		if f == "external" {
 			external = true
+		}
+		if f == "private" || f == "internal" {
+			local = true
 		}
 		if f == "global" || f == "constant" {
 			kindIdx = i
@@ -1107,7 +1112,7 @@ func parseGlobal(line string, mod *irModule) (*irGlobal, error) {
 	if err != nil {
 		return nil, fmt.Errorf("global %s: %v", name, err)
 	}
-	g := &irGlobal{name: name, typ: typ, external: external, mod: mod}
+	g := &irGlobal{name: name, typ: typ, external: external, local: local, mod: mod}
 	if external {
 		return g, nil
 	}

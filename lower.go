@@ -24,10 +24,10 @@ type bioImage struct {
 }
 
 type linkStats struct {
-	functions int
+	functions  int
 	codeCodons int
-	dataBytes int
-	globals   int
+	dataBytes  int
+	globals    int
 }
 
 type codeFixup struct {
@@ -44,20 +44,20 @@ type dataReloc struct {
 }
 
 type linker struct {
-	mods      []*irModule
-	funcs     map[string]*irFunction
-	funcOrder []string
-	globals   map[string]*irGlobal
-	globalOrd []string
-	globalOff map[string]int64
-	globalSz  map[string]int64
-	data      []byte
+	mods       []*irModule
+	funcs      map[string]*irFunction
+	funcOrder  []string
+	globals    map[string]*irGlobal
+	globalOrd  []string
+	globalOff  map[string]int64
+	globalSz   map[string]int64
+	data       []byte
 	dataRelocs []dataReloc
-	code      []int
-	fixups    []codeFixup
-	labels    map[string]int
-	labelSeq  int
-	hostCalls map[string]bool
+	code       []int
+	fixups     []codeFixup
+	labels     map[string]int
+	labelSeq   int
+	hostCalls  map[string]bool
 }
 
 func linkIRFiles(paths []string) (*bioImage, *linkStats, error) {
@@ -72,11 +72,12 @@ func linkIRFiles(paths []string) (*bioImage, *linkStats, error) {
 			"bio_getppid": true, "bio_yield": true, "bio_wait": true, "bio_kill": true,
 		},
 	}
-	for _, path := range paths {
+	for idx, path := range paths {
 		mod, err := parseIRFile(path)
 		if err != nil {
 			return nil, nil, err
 		}
+		renameLocalGlobals(mod, idx)
 		l.mods = append(l.mods, mod)
 		for _, name := range mod.funcOrd {
 			fn := mod.funcs[name]
@@ -130,6 +131,83 @@ func linkIRFiles(paths []string) (*bioImage, *linkStats, error) {
 		globals:    len(l.globals),
 	}
 	return img, stats, nil
+}
+
+// renameLocalGlobals gives private/internal globals a module-unique name and
+// rewrites references so that link-once constants like @.str don't collide.
+func renameLocalGlobals(mod *irModule, idx int) {
+	rename := map[string]string{}
+	for _, name := range mod.globalOrd {
+		g := mod.globals[name]
+		if g.external || !g.local {
+			continue
+		}
+		newName := fmt.Sprintf("%s#m%d", name, idx)
+		rename[name] = newName
+		g.name = newName
+		mod.globals[newName] = g
+		delete(mod.globals, name)
+		for i, n := range mod.globalOrd {
+			if n == name {
+				mod.globalOrd[i] = newName
+				break
+			}
+		}
+	}
+	if len(rename) == 0 {
+		return
+	}
+	fixOps := func(ops []operand) {
+		for i := range ops {
+			if ops[i].kind == opGlobal {
+				if nn, ok := rename[ops[i].global]; ok {
+					ops[i].global = nn
+				}
+			}
+		}
+	}
+	for _, fn := range mod.funcs {
+		for _, b := range fn.blocks {
+			for _, in := range b.insts {
+				fixOps(in.operands)
+				fixOps(in.args)
+				fixOps(in.indices)
+				for i := range in.phiIn {
+					if in.phiIn[i].val.kind == opGlobal {
+						if nn, ok := rename[in.phiIn[i].val.global]; ok {
+							in.phiIn[i].val.global = nn
+						}
+					}
+				}
+				if in.hasCallee && in.callee.kind == opGlobal {
+					if nn, ok := rename[in.callee.global]; ok {
+						in.callee.global = nn
+					}
+				}
+			}
+		}
+	}
+	for _, g := range mod.globals {
+		if g.val != nil {
+			g.val = renameConst(g.val, rename)
+		}
+	}
+}
+
+func renameConst(v constVal, rename map[string]string) constVal {
+	switch x := v.(type) {
+	case constGlobal:
+		if nn, ok := rename[x.name]; ok {
+			x.name = nn
+		}
+		return x
+	case constAggregate:
+		for i := range x.elems {
+			x.elems[i] = renameConst(x.elems[i], rename)
+		}
+		return x
+	}
+	return v
 }
 
 func isSpecialGlobal(g *irGlobal) bool {
@@ -394,20 +472,20 @@ func (l *linker) emitRuntime() error {
 // __bio_memcpy(dst, src, n): byte copy, returns dst.
 func (l *linker) emitMemcpyHelper() {
 	l.mark("fn:__bio_memcpy")
-	l.emitOpImm("ENTER", 24)
+	l.emitOpImm("ENTER", 32)
 	l.emitStoreSlot(16) // n
 	l.emitStoreSlot(8)  // src
 	l.emitStoreSlot(0)  // dst
+	l.emitLoadSlot(0)
+	l.emitStoreSlot(24) // saved original dst
 	loop := l.newLabel("memcpy_loop")
 	done := l.newLabel("memcpy_done")
 	l.mark(loop)
 	l.emitLoadSlot(16)
 	l.emitJump("JZ", done)
 	l.emitLoadSlot(8)
-	l.emitOp("LOAD64")
 	l.emitOp("LOAD8U")
 	l.emitLoadSlot(0)
-	l.emitOp("LOAD64")
 	l.emitOp("STORE8")
 	l.emitLoadSlot(0)
 	l.emitOpImm("PUSH", 1)
@@ -423,7 +501,7 @@ func (l *linker) emitMemcpyHelper() {
 	l.emitStoreSlot(16)
 	l.emitJump("JMP", loop)
 	l.mark(done)
-	l.emitLoadSlot(0)
+	l.emitLoadSlot(24)
 	l.emitOp("LEAVE")
 	l.emitOp("RET")
 }
@@ -431,10 +509,12 @@ func (l *linker) emitMemcpyHelper() {
 // __bio_memset(dst, val, n): byte fill, returns dst.
 func (l *linker) emitMemsetHelper() {
 	l.mark("fn:__bio_memset")
-	l.emitOpImm("ENTER", 24)
+	l.emitOpImm("ENTER", 32)
 	l.emitStoreSlot(16)
 	l.emitStoreSlot(8)
 	l.emitStoreSlot(0)
+	l.emitLoadSlot(0)
+	l.emitStoreSlot(24)
 	loop := l.newLabel("memset_loop")
 	done := l.newLabel("memset_done")
 	l.mark(loop)
@@ -443,7 +523,6 @@ func (l *linker) emitMemsetHelper() {
 	l.emitLoadSlot(8)
 	l.emitOp("TRUNC8")
 	l.emitLoadSlot(0)
-	l.emitOp("LOAD64")
 	l.emitOp("STORE8")
 	l.emitLoadSlot(0)
 	l.emitOpImm("PUSH", 1)
@@ -455,7 +534,7 @@ func (l *linker) emitMemsetHelper() {
 	l.emitStoreSlot(16)
 	l.emitJump("JMP", loop)
 	l.mark(done)
-	l.emitLoadSlot(0)
+	l.emitLoadSlot(24)
 	l.emitOp("LEAVE")
 	l.emitOp("RET")
 }
@@ -467,7 +546,8 @@ func (l *linker) emitMemmoveHelper() {
 	l.emitStoreSlot(24) // n
 	l.emitStoreSlot(16) // src
 	l.emitStoreSlot(8)  // dst
-	l.emitStoreSlot(0)  // saved original dst
+	l.emitLoadSlot(8)
+	l.emitStoreSlot(0) // saved original dst
 	backward := l.newLabel("memmove_back")
 	loop := l.newLabel("memmove_loop")
 	done := l.newLabel("memmove_done")
@@ -476,17 +556,15 @@ func (l *linker) emitMemmoveHelper() {
 	l.emitJump("JZ", done)
 	l.emitLoadSlot(8)
 	l.emitLoadSlot(16)
-	l.emitOp("LT_U")
+	l.emitOp("GT_U")
 	l.emitJump("JNZ", backward)
 	// forward copy
 	l.mark(loop)
 	l.emitLoadSlot(24)
 	l.emitJump("JZ", done)
 	l.emitLoadSlot(16)
-	l.emitOp("LOAD64")
 	l.emitOp("LOAD8U")
 	l.emitLoadSlot(8)
-	l.emitOp("LOAD64")
 	l.emitOp("STORE8")
 	l.emitLoadSlot(8)
 	l.emitOpImm("PUSH", 1)
@@ -504,12 +582,10 @@ func (l *linker) emitMemmoveHelper() {
 	// backward copy: dst += n, src += n; loop while n > 0: dst--, src--, n--; *dst = *src
 	l.mark(backward)
 	l.emitLoadSlot(8)
-	l.emitOp("LOAD64")
 	l.emitLoadSlot(24)
 	l.emitOp("ADD")
 	l.emitStoreSlot(8)
 	l.emitLoadSlot(16)
-	l.emitOp("LOAD64")
 	l.emitLoadSlot(24)
 	l.emitOp("ADD")
 	l.emitStoreSlot(16)
@@ -518,20 +594,16 @@ func (l *linker) emitMemmoveHelper() {
 	l.emitLoadSlot(24)
 	l.emitJump("JZ", done)
 	l.emitLoadSlot(8)
-	l.emitOp("LOAD64")
 	l.emitOpImm("PUSH", 1)
 	l.emitOp("SUB")
 	l.emitStoreSlot(8)
 	l.emitLoadSlot(16)
-	l.emitOp("LOAD64")
 	l.emitOpImm("PUSH", 1)
 	l.emitOp("SUB")
 	l.emitStoreSlot(16)
 	l.emitLoadSlot(16)
-	l.emitOp("LOAD64")
 	l.emitOp("LOAD8U")
 	l.emitLoadSlot(8)
-	l.emitOp("LOAD64")
 	l.emitOp("STORE8")
 	l.emitLoadSlot(24)
 	l.emitOpImm("PUSH", 1)
@@ -677,9 +749,9 @@ func isTerminator(op string) bool {
 	return false
 }
 
-func (g *funcGen) emitSlotAddr(off int64) { g.l.emitSlotAddr(off) }
+func (g *funcGen) emitSlotAddr(off int64)  { g.l.emitSlotAddr(off) }
 func (g *funcGen) emitStoreSlot(off int64) { g.l.emitStoreSlot(off) }
-func (g *funcGen) emitLoadSlot(off int64) { g.l.emitLoadSlot(off) }
+func (g *funcGen) emitLoadSlot(off int64)  { g.l.emitLoadSlot(off) }
 
 func (g *funcGen) storeResult(name string) {
 	off, ok := g.slots[name]
@@ -1102,6 +1174,7 @@ func (g *funcGen) emitCall(in *inst) error {
 				helper = "__bio_memmove"
 			}
 			g.l.emitJump("CALL", "fn:"+helper)
+			g.l.emitOp("POP")
 			return nil
 		case strings.HasPrefix(name, "llvm.memset"):
 			if len(in.args) < 3 {
@@ -1113,6 +1186,7 @@ func (g *funcGen) emitCall(in *inst) error {
 				}
 			}
 			g.l.emitJump("CALL", "fn:__bio_memset")
+			g.l.emitOp("POP")
 			return nil
 		case strings.HasPrefix(name, "llvm.cttz"):
 			if len(in.args) < 1 {
@@ -1183,6 +1257,23 @@ func (g *funcGen) emitCall(in *inst) error {
 			g.l.emitOpImm("SYSCALL", int64(num))
 			if in.result != "" {
 				g.storeResult(in.result)
+			}
+			return nil
+		}
+		if name == "memcpy" || name == "memmove" || name == "memset" {
+			if len(in.args) < 3 {
+				return fmt.Errorf("%s expects 3 args", name)
+			}
+			for i := 0; i < 3; i++ {
+				if err := g.loadTyped(in.args[i]); err != nil {
+					return err
+				}
+			}
+			g.l.emitJump("CALL", "fn:__bio_"+name)
+			if in.result != "" {
+				g.storeResult(in.result)
+			} else {
+				g.l.emitOp("POP")
 			}
 			return nil
 		}

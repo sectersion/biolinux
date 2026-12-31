@@ -172,6 +172,83 @@ func TestRealKernelIRProvenance(t *testing.T) {
 	}
 }
 
+var busyboxIRFiles = []string{
+	"busybox/driver.ll", "busybox/skip_whitespace.ll", "busybox/str_tolower.ll",
+	"busybox/trim.ll", "busybox/compare_string_array.ll", "busybox/strrstr.ll",
+	"busybox/safe_strncpy.ll", "busybox/endofname.ll", "busybox/nuke_str.ll",
+	"string.ll", "ctype.ll",
+}
+
+func busyboxIRPaths() []string {
+	paths := make([]string, len(busyboxIRFiles))
+	for i, f := range busyboxIRFiles {
+		paths[i] = filepath.Join("testdata", "ir", f)
+	}
+	return paths
+}
+
+const expectedBusyBoxConsole = `skip_whitespace=linux
+skip_non_whitespace= command line
+str_tolower=linux-1.37
+trim=[busybox]
+is_prefixed_with=6.12
+is_prefixed_miss=0
+is_suffixed_with=.tar
+strrstr_offset=18
+safe_strncpy=[a very ]
+overlapping_strcpy=overlap-ok
+endofname==/bin
+nuke_str_len=0
+busybox-libbb: done
+`
+
+func TestRealBusyBoxLibbbGenome(t *testing.T) {
+	img, stats, err := linkIRFiles(busyboxIRPaths())
+	if err != nil {
+		t.Fatalf("link: %v", err)
+	}
+	if stats.functions < 50 {
+		t.Fatalf("expected 50+ functions from BusyBox libbb + kernel string, got %d", stats.functions)
+	}
+	res := newKernel(img, kernelOptions{}).run()
+	if res.status != "ok" {
+		t.Fatalf("status = %s", res.status)
+	}
+	if res.console != expectedBusyBoxConsole {
+		t.Fatalf("console mismatch:\n--- got ---\n%s\n--- want ---\n%s", res.console, expectedBusyBoxConsole)
+	}
+	if len(res.processes) != 1 || res.processes[0].exitCode != 0 {
+		t.Fatalf("unexpected processes: %+v", res.processes)
+	}
+	if res.totalSteps < 1000 {
+		t.Fatalf("suspiciously few instructions executed: %d", res.totalSteps)
+	}
+}
+
+func TestRealBusyBoxIRProvenance(t *testing.T) {
+	wantFuncs := map[string][]string{
+		"busybox/skip_whitespace.ll":      {"skip_whitespace", "skip_non_whitespace"},
+		"busybox/str_tolower.ll":          {"str_tolower"},
+		"busybox/trim.ll":                 {"trim"},
+		"busybox/compare_string_array.ll": {"is_prefixed_with", "is_suffixed_with"},
+		"busybox/strrstr.ll":              {"strrstr"},
+		"busybox/safe_strncpy.ll":         {"safe_strncpy", "overlapping_strcpy"},
+		"busybox/endofname.ll":            {"endofname"},
+		"busybox/nuke_str.ll":             {"nuke_str"},
+	}
+	for file, names := range wantFuncs {
+		mod, err := parseIRFile(filepath.Join("testdata", "ir", file))
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+		for _, fn := range names {
+			if _, ok := mod.funcs[fn]; !ok {
+				t.Fatalf("%s is missing expected BusyBox function %s", file, fn)
+			}
+		}
+	}
+}
+
 func TestForkWaitWithHandwrittenIR(t *testing.T) {
 	ir := `@msg = private unnamed_addr constant [6 x i8] c"hello\00"
 declare i64 @bio_write(ptr, i64)
